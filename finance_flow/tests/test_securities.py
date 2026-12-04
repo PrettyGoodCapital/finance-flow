@@ -271,6 +271,18 @@ def test_listings_resolution_check_flags_new_unresolved_listings_after_grace(tmp
     with pytest.raises(RuntimeError, match="exceed 0"):
         backlog.model_copy(update={"fail_on_unresolved": True})(date(2025, 1, 6))
 
+    # FRESH first appears on 2025-01-07, so a CUSIP master that stops on 2025-01-06 cannot have resolved it.
+    master = DatasetDefinition(name="master", key_template="master/{date}.parquet", store=LocalFileOutput(path=tmp_path / "master"))
+    master.write_bytes(date(2025, 1, 6), b"master")
+    waiting = check.model_copy(update={"identifier_source": master})
+    result = waiting(date(2025, 1, 8)).value
+    assert (result["overdue"], [row["ticker"] for row in result["waiting"]], result["status"]) == ([], ["FRESH"], "failed")
+    with pytest.raises(RuntimeError, match="1 new listings wait on master, which has no partition since 2025-01-07: FRESH"):
+        waiting.model_copy(update={"fail_on_unresolved": True})(date(2025, 1, 8))
+    master.write_bytes(date(2025, 1, 7), b"master")
+    result = waiting(date(2025, 1, 8)).value
+    assert ([row["ticker"] for row in result["overdue"]], result["waiting"]) == (["FRESH"], [])
+
 
 def test_security_listings_accept_identifier_fills_without_name_validation(tmp_path):
     snapshot, fill, output = _datasets(tmp_path)

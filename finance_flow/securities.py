@@ -825,6 +825,9 @@ class ListingsResolutionCheckModel(CallableModel):
     The check fails when a ticker first listed on or after ``baseline_date`` is still unresolved after
     ``grace_sessions`` sessions, or when the session's unresolved count exceeds ``max_unresolved``. Tickers listed
     before ``baseline_date`` that were never resolved are the known backlog and only count toward ``max_unresolved``.
+
+    With ``identifier_source`` set, overdue listings first seen after that dataset's latest partition are reported as
+    waiting on it rather than as unresolved, so a late source names itself in the failure instead of its tickers.
     """
 
     listings: DatasetDefinition
@@ -835,6 +838,9 @@ class ListingsResolutionCheckModel(CallableModel):
     )
     max_unresolved: int | None = Field(default=None, ge=0, description="Largest unresolved count allowed on a session.")
     ignore_types: list[str] = Field(default_factory=list, description="Listing types excluded from the check.")
+    identifier_source: DatasetDefinition | None = Field(
+        default=None, description="Dataset new listings resolve from, such as a CUSIP master; listings newer than its latest partition wait on it."
+    )
     fail_on_unresolved: bool = False
     lookback_days: int = Field(default=10, ge=1, description="How far back to look for the latest session on or before the date.")
     explain: bool = False
@@ -901,6 +907,14 @@ class ListingsResolutionCheckModel(CallableModel):
             else pl.lit(self.grace_sessions)
         )
         overdue = new.filter(pl.col("sessions") >= grace)
+        waiting, latest_source, source_name = overdue.head(0), None, None
+        if self.identifier_source is not None and overdue.height:
+            source = self.identifier_source
+            source_name = source.name
+            present = [day for day in source.partitions(overdue["first_seen"].min(), context.date) if source.exists(day)]
+            latest_source = max(present, default=None)
+            waits = pl.col("first_seen") > latest_source if latest_source else pl.lit(True)
+            waiting, overdue = overdue.filter(waits), overdue.filter(~waits)
         too_many = self.max_unresolved is not None and unresolved.height > self.max_unresolved
         value = {
             "date": context.date.isoformat(),
@@ -909,7 +923,8 @@ class ListingsResolutionCheckModel(CallableModel):
             "max_unresolved": self.max_unresolved,
             "new_unresolved": new.to_dicts(),
             "overdue": overdue.to_dicts(),
-            "status": "failed" if (overdue.height or too_many) else "ok",
+            "waiting": waiting.to_dicts(),
+            "status": "failed" if (overdue.height or waiting.height or too_many) else "ok",
         }
         logger.info(
             "listings check %s: %s listings, %s unresolved (max %s), %s new unresolved, %s overdue",
@@ -920,7 +935,7 @@ class ListingsResolutionCheckModel(CallableModel):
             new.height,
             overdue.height,
         )
-        for row in overdue.to_dicts():
+        for row in [*overdue.to_dicts(), *waiting.to_dicts()]:
             logger.warning(
                 "unresolved %s (%s, %s) first listed %s, %s sessions: %s",
                 row["ticker"],
@@ -935,6 +950,12 @@ class ListingsResolutionCheckModel(CallableModel):
             if overdue.height:
                 reasons.append(
                     f"{overdue.height} new listings unresolved after {self.grace_sessions} sessions: {', '.join(overdue['ticker'].to_list()[:20])}"
+                )
+            if waiting.height:
+                after = f"after {latest_source}" if latest_source else f"since {waiting['first_seen'].min()}"
+                reasons.append(
+                    f"{waiting.height} new listings wait on {source_name}, which has no partition {after}: "
+                    f"{', '.join(waiting['ticker'].to_list()[:20])}"
                 )
             if too_many:
                 reasons.append(f"{unresolved.height} unresolved listings exceed {self.max_unresolved}")
